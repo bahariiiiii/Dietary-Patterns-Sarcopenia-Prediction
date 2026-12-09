@@ -1,0 +1,424 @@
+"""
+01_data_cleaning_preprocessing.py
+
+Purpose
+-------
+Prepare a minimal, leakage-free modeling input dataset for downstream analyses.
+
+This script performs ONLY rule-based preprocessing:
+- reads raw participant-level data
+- standardizes column names
+- identifies FFQ / food intake columns
+- converts FFQ frequencies to daily-equivalent consumption
+- converts food intake to grams/day using predefined portion sizes
+- aggregates foods into predefined food groups
+- keeps clinical / non-food predictors unchanged
+- removes identifier columns
+- saves a minimal processed dataset for:
+    (a) exploratory dietary pattern analysis (File 02)
+    (b) nested CV prediction modeling (File 03)
+
+This script intentionally does NOT perform:
+- imputation
+- scaling / normalization
+- winsorization / outlier capping
+- energy adjustment
+- NMF / PCA / factor analysis
+- train/test split or cross-validation
+- any outcome-guided preprocessing
+
+Rationale
+---------
+All learnable or data-adaptive preprocessing must be performed inside
+training folds in downstream modeling to avoid information leakage.
+"""
+
+from pathlib import Path
+import json
+import re
+import warnings
+import pandas as pd
+import numpy as np
+
+
+# =============================================================================
+# CONFIG
+# =============================================================================
+
+RAW_DATA_PATH = Path("data/raw/raw_data.csv")
+PORTION_SIZE_PATH = Path("data/external/portion_sizes.csv")
+FOOD_GROUP_PATH = Path("data/external/food_groups.csv")
+
+OUTPUT_DIR = Path("data/processed")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+OUTPUT_DATA_PATH = OUTPUT_DIR / "processed_data_for_model_minimal.csv"
+OUTPUT_META_PATH = OUTPUT_DIR / "minimal_prediction_input_metadata.json"
+
+TARGET_COL = "sarcopenia"
+ENERGY_COL = "energy_kcal"
+
+# Optional: known ID / administrative columns to remove if present
+ID_CANDIDATES = [
+    "id", "participant_id", "record_id", "study_id", "subject_id",
+    "name", "fullname", "national_id", "phone", "mobile"
+]
+
+# Optional: columns that may look like food columns but should be excluded
+FOOD_EXCLUDE_COLS = {
+    "food_security",
+    "food_security_score",
+    "ffq_total_score",
+    "ffq_quality_score",
+    "diet_score",
+}
+
+# =============================================================================
+# HELPERS
+# =============================================================================
+
+def normalize_name(s: str) -> str:
+    """Normalize column names for safer matching."""
+    s = str(s).strip().lower()
+    s = re.sub(r"[^\w]+", "_", s)
+    s = re.sub(r"_+", "_", s).strip("_")
+    return s
+
+
+def slugify(s: str) -> str:
+    """Create filesystem / column-safe labels."""
+    return normalize_name(s)
+
+
+def recode_frequency_value(x):
+    """
+    Convert common FFQ frequency codings to daily-equivalent frequency.
+
+    Examples:
+    - never / no -> 0
+    - 1 per month -> 1/30
+    - 2-4 per week -> 3/7
+    - 1 per day -> 1
+    - 2-3 per day -> 2.5
+
+    Numeric values are passed through unchanged.
+    """
+    if pd.isna(x):
+        return np.nan
+
+    if isinstance(x, (int, float, np.integer, np.floating)):
+        return float(x)
+
+    s = str(x).strip().lower()
+
+    mapping = {
+        "never": 0.0,
+        "no": 0.0,
+        "none": 0.0,
+        "rarely": 1 / 30,
+        "1/month": 1 / 30,
+        "1 per month": 1 / 30,
+        "2-3/month": 2.5 / 30,
+        "2-4/month": 3.0 / 30,
+        "1/week": 1 / 7,
+        "1 per week": 1 / 7,
+        "2-4/week": 3 / 7,
+        "2-3/week": 2.5 / 7,
+        "5-6/week": 5.5 / 7,
+        "1/day": 1.0,
+        "1 per day": 1.0,
+        "2-3/day": 2.5,
+        "4-5/day": 4.5,
+        "6+/day": 6.0,
+        "6+ per day": 6.0,
+    }
+
+    if s in mapping:
+        return mapping[s]
+
+    # Try parsing raw numeric strings
+    try:
+        return float(s)
+    except ValueError:
+        warnings.warn(f"Unrecognized FFQ frequency value encountered: {x!r}")
+        return np.nan
+
+
+def recode_frequency_column(series: pd.Series) -> pd.Series:
+    """Apply FFQ frequency recoding to a full column."""
+    return series.apply(recode_frequency_value)
+
+
+def infer_food_columns(df: pd.DataFrame):
+    """
+    Identify likely food/FFQ columns based on column naming patterns.
+    This is intentionally conservative and metadata will store detected columns.
+    """
+    candidate_cols = []
+    for c in df.columns:
+        n = normalize_name(c)
+
+        if n in {TARGET_COL, ENERGY_COL}:
+            continue
+        if n in FOOD_EXCLUDE_COLS:
+            continue
+
+        if n.startswith("food_") or n.startswith("ffq_"):
+            candidate_cols.append(c)
+
+    return sorted(candidate_cols)
+
+
+def load_portion_size_mapping(path: Path):
+    """
+    Expected CSV columns:
+    - food_item
+    - portion_grams
+
+    Matching is done on normalized food_item names.
+    """
+    if not path.exists():
+        raise FileNotFoundError(f"Portion size file not found: {path}")
+
+    ps = pd.read_csv(path)
+    ps.columns = [normalize_name(c) for c in ps.columns]
+
+    required = {"food_item", "portion_grams"}
+    missing = required - set(ps.columns)
+    if missing:
+        raise ValueError(f"portion_sizes.csv missing required columns: {missing}")
+
+    ps["food_item"] = ps["food_item"].astype(str).map(normalize_name)
+    ps["portion_grams"] = pd.to_numeric(ps["portion_grams"], errors="coerce")
+
+    if ps["portion_grams"].isna().any():
+        bad = ps.loc[ps["portion_grams"].isna(), "food_item"].tolist()
+        raise ValueError(f"Invalid portion_grams values for food items: {bad}")
+
+    return dict(zip(ps["food_item"], ps["portion_grams"]))
+
+
+def load_food_group_mapping(path: Path):
+    """
+    Expected CSV columns:
+    - food_item
+    - food_group
+
+    Matching is done on normalized food_item names.
+    """
+    if not path.exists():
+        raise FileNotFoundError(f"Food group file not found: {path}")
+
+    fg = pd.read_csv(path)
+    fg.columns = [normalize_name(c) for c in fg.columns]
+
+    required = {"food_item", "food_group"}
+    missing = required - set(fg.columns)
+    if missing:
+        raise ValueError(f"food_groups.csv missing required columns: {missing}")
+
+    fg["food_item"] = fg["food_item"].astype(str).map(normalize_name)
+    fg["food_group"] = fg["food_group"].astype(str).str.strip()
+
+    return dict(zip(fg["food_item"], fg["food_group"]))
+
+
+def aggregate_food_groups(df: pd.DataFrame, food_cols, group_dict):
+    """
+    Aggregate food items into predefined food groups.
+
+    Because you confirmed there is no missing data in predictors,
+    fillna(0.0) here is operationally harmless. Still, numeric coercion is used
+    for robustness.
+    """
+    grouped = pd.DataFrame(index=df.index)
+    group_sources = {}
+
+    for col in food_cols:
+        if col not in df.columns:
+            continue
+
+        normalized_col = normalize_name(col)
+        group_name = group_dict.get(normalized_col, col)
+        out_col = f"food_{slugify(group_name)}"
+
+        values = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+
+        if out_col not in grouped.columns:
+            grouped[out_col] = values.copy()
+            group_sources[out_col] = [col]
+        else:
+            grouped[out_col] = grouped[out_col] + values
+            group_sources[out_col].append(col)
+
+    return grouped, group_sources
+
+
+def drop_id_columns(df: pd.DataFrame):
+    """Drop likely identifier columns if present."""
+    to_drop = [c for c in df.columns if normalize_name(c) in ID_CANDIDATES]
+    return df.drop(columns=to_drop, errors="ignore"), to_drop
+
+# =============================================================================
+# MAIN
+# =============================================================================
+
+def main():
+    print("Loading raw data...")
+    if not RAW_DATA_PATH.exists():
+        raise FileNotFoundError(f"Raw data file not found: {RAW_DATA_PATH}")
+
+    df = pd.read_csv(RAW_DATA_PATH)
+
+    # Preserve original names in metadata, but normalize working names
+    original_columns = df.columns.tolist()
+    df.columns = [normalize_name(c) for c in df.columns]
+
+    # Basic column presence checks
+    required_main = {TARGET_COL, ENERGY_COL}
+    missing_main = required_main - set(df.columns)
+    if missing_main:
+        raise ValueError(f"Raw data missing required columns: {missing_main}")
+
+    # Outcome validation (user confirmed it is already numeric 0/1)
+    if not pd.api.types.is_numeric_dtype(df[TARGET_COL]):
+        raise TypeError(f"{TARGET_COL} must be numeric 0/1.")
+    unique_target = sorted(pd.Series(df[TARGET_COL]).dropna().unique().tolist())
+    if not set(unique_target).issubset({0, 1}):
+        raise ValueError(f"{TARGET_COL} must contain only 0/1. Found: {unique_target}")
+    df[TARGET_COL] = df[TARGET_COL].astype(int)
+
+    # Energy sanity check
+    df[ENERGY_COL] = pd.to_numeric(df[ENERGY_COL], errors="coerce")
+    invalid_energy_mask = df[ENERGY_COL].isna() | (df[ENERGY_COL] <= 0)
+    n_invalid_energy = int(invalid_energy_mask.sum())
+    if n_invalid_energy > 0:
+        warnings.warn(
+            f"{n_invalid_energy} rows have invalid {ENERGY_COL} (missing or <= 0). "
+            f"They will be retained in this minimal dataset; handle if needed downstream."
+        )
+
+    # Identify food columns
+    food_cols = infer_food_columns(df)
+    if len(food_cols) == 0:
+        raise ValueError("No food/FFQ columns were detected. Check naming conventions.")
+
+    print(f"Detected {len(food_cols)} food columns.")
+
+    # Load external mappings
+    portion_dict = load_portion_size_mapping(PORTION_SIZE_PATH)
+    group_dict = load_food_group_mapping(FOOD_GROUP_PATH)
+
+    # Recode food variables to grams/day
+    transformed_food = pd.DataFrame(index=df.index)
+    missing_portion_size_food_cols = []
+
+    print("Converting FFQ frequencies to grams/day...")
+    for col in food_cols:
+        daily_freq = recode_frequency_column(df[col])
+
+        portion_key = normalize_name(col)
+        if portion_key not in portion_dict:
+            raise ValueError(f"No portion size found for food column: {col}")
+        factor = portion_dict[portion_key]
+
+        transformed_food[col] = daily_freq * factor
+
+    # Aggregate predefined food groups
+    print("Aggregating food items into predefined food groups...")
+    grouped_food_df, group_sources = aggregate_food_groups(
+        transformed_food, food_cols, group_dict
+    )
+
+    # Keep non-food columns unchanged
+    non_food_cols = [c for c in df.columns if c not in food_cols]
+    clinical_df = df[non_food_cols].copy()
+
+    # Drop likely ID columns
+    clinical_df, dropped_id_cols = drop_id_columns(clinical_df)
+
+    # Reorder: outcome first, grouped foods next, then remaining clinical vars
+    clinical_cols_final = [c for c in clinical_df.columns if c != TARGET_COL]
+    if TARGET_COL not in clinical_df.columns:
+        raise ValueError(f"Target column {TARGET_COL} was unexpectedly removed.")
+
+    final_df = pd.concat(
+        [
+            clinical_df[[TARGET_COL]],
+            grouped_food_df,
+            clinical_df[clinical_cols_final],
+        ],
+        axis=1,
+    )
+
+    # Remove duplicated columns if any accidental duplication occurred
+    final_df = final_df.loc[:, ~final_df.columns.duplicated()].copy()
+
+    # Final shape checks
+    if final_df.empty:
+        raise ValueError("Final processed dataset is empty.")
+
+    if TARGET_COL not in final_df.columns:
+        raise ValueError(f"Final dataset must contain target column: {TARGET_COL}")
+
+    # Save dataset
+    final_df.to_csv(OUTPUT_DATA_PATH, index=False)
+
+    # Save metadata
+    metadata = {
+        "script_name": "01_data_cleaning_preprocessing.py",
+        "purpose": "Create minimal leakage-free modeling input dataset.",
+        "input_files": {
+            "raw_data": str(RAW_DATA_PATH),
+            "portion_sizes": str(PORTION_SIZE_PATH),
+            "food_groups": str(FOOD_GROUP_PATH),
+        },
+        "output_file": str(OUTPUT_DATA_PATH),
+        "n_rows": int(final_df.shape[0]),
+        "n_columns": int(final_df.shape[1]),
+        "target_column": TARGET_COL,
+        "energy_column": ENERGY_COL,
+        "n_original_columns": int(len(original_columns)),
+        "n_detected_food_columns": int(len(food_cols)),
+        "detected_food_columns": food_cols,
+        "n_grouped_food_columns": int(grouped_food_df.shape[1]),
+        "grouped_food_columns": grouped_food_df.columns.tolist(),
+        "group_sources": group_sources,
+        "dropped_id_columns": dropped_id_cols,
+        "missing_portion_size_food_columns": missing_portion_size_food_cols,
+        "invalid_energy_row_count": n_invalid_energy,
+        "preprocessing_applied": [
+            "column name normalization",
+            "FFQ frequency recoding to daily equivalents",
+            "conversion to grams/day using predefined portion sizes",
+            "aggregation into predefined food groups",
+            "identifier column removal",
+        ],
+        "preprocessing_not_applied": [
+            "imputation",
+            "scaling",
+            "winsorization",
+            "energy adjustment",
+            "NMF",
+            "PCA/factor analysis",
+            "train/test split",
+            "cross-validation",
+            "outcome-guided preprocessing",
+        ],
+        "notes": [
+            "This file is intended as a minimal modeling input.",
+            "All learnable preprocessing must be performed downstream within training folds.",
+            "Exploratory NMF on the full dataset should be kept separate from predictive modeling.",
+        ],
+    }
+
+    with open(OUTPUT_META_PATH, "w", encoding="utf-8") as f:
+        json.dump(metadata, f, ensure_ascii=False, indent=2)
+
+    print(f"Saved processed dataset to: {OUTPUT_DATA_PATH}")
+    print(f"Saved metadata to: {OUTPUT_META_PATH}")
+    print("Done.")
+
+
+if __name__ == "__main__":
+    main()
