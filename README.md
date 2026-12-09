@@ -72,10 +72,6 @@ The following classification algorithms will be implemented and evaluated:
 **Endocrinology and Metabolism Research Institute**  
 Tehran University of Medical Sciences, Tehran, Iran.
 
-## Project Status
-
-This project is currently under development. Data analysis, dietary pattern identification, and predictive modeling are part of the ongoing research workflow.
-
 ## Disclaimer
 
 This repository is intended for research and educational purposes. No personally identifiable or confidential patient information is included in this repository.
